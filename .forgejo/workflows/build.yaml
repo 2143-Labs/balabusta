@@ -1,0 +1,76 @@
+name: balabusta-cd
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: '0 0 * * 0'
+
+concurrency:
+  group: "balabusta-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  image: registry.ts.2143.me/2143-labs/balabusta
+
+jobs:
+  build:
+    # A fork's code must not run on the self-hosted runner.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: [self-hosted, nixos]
+    timeout-minutes: 30
+    enable-openid-connect: true
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # GitHub's run numbers reached 20; Forgejo's start at 1 again.
+      - name: Choose the image tag
+        id: meta
+        run: echo "tag=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
+
+      # --pull: the weekly run exists to pick up a new base image.
+      - name: Build
+        run: docker build --pull -t "$image:${{ steps.meta.outputs.tag }}" .
+
+      # Every job here runs as the same user, so the login goes into a job-private DOCKER_CONFIG,
+      # which the last step removes.
+      - name: Log in to the registry
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"; mkdir -p "$DOCKER_CONFIG"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          c=$(mktemp); trap 'rm -f "$c"' EXIT
+          scripts/ci-openbao-read.sh balabusta-ci-registry john2143-com/default/zot-balabusta-ci "$c"
+          jq -j .token "$c" | docker login registry.ts.2143.me -u "$(jq -r .username "$c")" --password-stdin
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: docker push "$image:${{ steps.meta.outputs.tag }}"
+
+      - name: Remove the registry login
+        if: always()
+        run: '[ -z "${DOCKER_CONFIG:-}" ] || rm -rf "$DOCKER_CONFIG"'
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, nixos]
+    timeout-minutes: 15
+    enable-openid-connect: true
+    steps:
+      - name: Point argo at the new image
+        env:
+          # Authorized Integration "balabusta-fj" (argo scripts/forgejo-ci-integrations.sh). Not a secret.
+          AUDIENCE: "u:35:40469474-2a5c-417d-896c-8e0e61899b4d"
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+          git clone -q https://git.2143.me/2143-Labs/argo.git "$dir"
+          "$dir/scripts/ci-bump.sh" "bump balabusta image to $TAG" \
+            image workloads/friends/balabusta/deployment.yaml balabusta "registry.ts.2143.me/2143-labs/balabusta:$TAG"
